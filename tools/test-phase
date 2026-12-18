@@ -107,7 +107,7 @@ Runner support is a class with mode, command, failures, counts and class_of; ano
 class in RUNNERS. Dotnet runs a test project. Vitest runs a job whose test path ends in package.json (for
 example web/package.json): in that folder it installs with the nearest lockfile, looked up from that folder
 to the repo root (pnpm-lock.yaml: pnpm install --frozen-lockfile; package-lock.json: npm ci in the lockfile's
-folder; yarn.lock is refused, and with no lockfile pnpm install runs), then runs `vitest run --reporter=verbose` (or `npm test -- --reporter=verbose`, `pnpm run test`, when the package.json "test" script runs vitest or one node file, with no &&, ; or |)
+folder; yarn.lock is refused, and with no lockfile pnpm install runs), then runs `vitest run --reporter=verbose` (or `npm test -- --reporter=verbose`, `pnpm run test`, when the package.json "test" script runs vitest or one node file, with no &&, ; or |; a full run of a "test" script chained with &&, ; or | runs `npm test` or `pnpm run test` whole, with no reporter added, and a filtered run of it keeps the bare vitest run on the files. The failures of a run are named from vitest's output and from node --test, as TAP or spec output, as file > suite > test)
 (pnpm exec, or npx for npm), the fast filter pieces as file filters. A failed test file is the class, so the
 rerun is per file. Playwright runs a job whose test path ends in playwright.config.ts, .js, .mjs or .cjs: the
 same install in the config's folder, then `playwright test --reporter=list` with the filter pieces as file
@@ -445,6 +445,79 @@ VITEST_FAIL_BLOCK = re.compile(r"^\s*FAIL\s+(?:\|[^|]*\|\s*)?(\S.*?)\s*$")
 VITEST_TIME = re.compile(r"\s+\d+(?:\.\d+)?\s*m?s$")
 VITEST_RETRY = re.compile(r"\s+\((?:retry|repeat) x\d+\)$")
 VITEST_FILE = re.compile(r"(?:(?! > | \[ ).)+?\.[cm]?[jt]sx?(?: > | \[ |$)")
+# node --test, from a "test" script that holds it. TAP is the default when output is not a terminal; the spec
+# reporter lists the failed tests again after the run under "failing tests:".
+NODE_TAP_FAIL = re.compile(r"^(\s*)not ok \d+ - (.*?)\s*$")
+NODE_TAP_SUB = re.compile(r"^(\s*)# Subtest: (.*?)\s*$")
+NODE_TAP_SKIP = re.compile(r"\s#\s*(?:SKIP|TODO)\b", re.I)
+NODE_SPEC_HEAD = re.compile(r"^\u2716 failing tests:\s*$")
+NODE_SPEC_AT = re.compile(r"^test at (.+?):\d+:\d+\s*$")
+NODE_SPEC_FAIL = re.compile(r"^\u2716\s+(\S.*?)(?:\s+\(\d+(?:\.\d+)?m?s\))?\s*$")
+NODE_DETAIL = 20
+
+
+def node_file(path):
+    """A test file as the run's folder sees it: relative when it is under the working directory."""
+    path = path[len("file://"):] if path.startswith("file://") else path
+    if os.path.isabs(path):
+        rel = os.path.relpath(path, os.getcwd())
+        if not rel.startswith(".."):
+            return rel
+    return path
+
+
+def node_name(file, ancestors, title):
+    """file > suite > test. A file that failed to run is named by the file alone."""
+    if title in (file, os.path.basename(file)) or node_file(title) == file:
+        return file
+    return " > ".join([file] + ancestors + [title])
+
+
+def node_failures(text):
+    """[(name, detail)] for the tests node --test reports as failed, from TAP or the spec reporter, each name once.
+    A suite that fails only because a test in it did (failureType subtestsFailed) is not named."""
+    lines = [ANSI.sub("", l).rstrip() for l in text.splitlines()]
+    out = {}
+    stack = []  # (indent, subtest title) of the open "# Subtest:" lines
+    for i, l in enumerate(lines):
+        m = NODE_TAP_SUB.match(l)
+        if m:
+            stack = [(n, t) for n, t in stack if n < len(m.group(1))] + [(len(m.group(1)), m.group(2))]
+            continue
+        m = NODE_TAP_FAIL.match(l)
+        if not m or NODE_TAP_SKIP.search(m.group(2)):
+            continue
+        indent = len(m.group(1))
+        end = i + 1
+        while end < min(i + NODE_DETAIL, len(lines)) and not NODE_TAP_FAIL.match(lines[end]) \
+                and not NODE_TAP_SUB.match(lines[end]) and lines[end].strip() != "...":
+            end += 1
+        block = "\n".join(lines[i:end])
+        kind = re.search(r"^\s*failureType: '?(\w+)", block, re.M)
+        if kind and kind.group(1) == "subtestsFailed":
+            continue
+        where = re.search(r"^\s*location: '(.+?):\d+:\d+'", block, re.M)
+        file = node_file(where.group(1)) if where else ""
+        name = node_name(file, [t for n, t in stack if n < indent], m.group(2)) if file else m.group(2)
+        out.setdefault(name, block)
+    spec = next((i for i, l in enumerate(lines) if NODE_SPEC_HEAD.match(l)), None)
+    if spec is not None:
+        file = ""
+        for i in range(spec + 1, len(lines)):
+            at = NODE_SPEC_AT.match(lines[i])
+            if at:
+                file = node_file(at.group(1))
+                continue
+            m = NODE_SPEC_FAIL.match(lines[i])
+            if m and file:
+                end = i + 1
+                while end < min(i + NODE_DETAIL, len(lines)) and not NODE_SPEC_AT.match(lines[end]) \
+                        and not NODE_SPEC_FAIL.match(lines[end]):
+                    end += 1
+                out.setdefault(node_name(file, [], m.group(1)), "\n".join(lines[i:end]).rstrip())
+    return list(out.items())
+
+
 VITEST_SCRIPT = """R=$PWD
 cd -- "$1" || exit 2
 shift
@@ -464,11 +537,17 @@ while :; do
 done
 # A "test" script that runs vitest, or one node file that does (it may set --root or the time zone, which a bare
 # vitest run from this folder would miss), is run instead, with the extra arguments after it. A chained script
-# (&&, ; or |), the npm init placeholder, jest and the like keep the bare vitest run.
-S=
-if [ "$T" = vitest ] && [ -n "$(node -p "s=(require('./package.json').scripts||{}).test||'';(/\\bvitest\\b|^\\s*node\\s/.test(s)&&!/&&|;|\\||no test specified/.test(s))?1:''" 2>/dev/null)" ]; then S=1; fi
+# (&&, ; or |) is run whole by a full run (it holds more than vitest, for example node --test), with no
+# --reporter added, since that would reach only its last command. A filtered run ("vitest-files") of a chained
+# script, the npm init placeholder, jest and the like keep the bare vitest run.
+S=; C=
+case "$T" in vitest|vitest-files)
+  K=$(node -p "s=(require('./package.json').scripts||{}).test||'';/no test specified/.test(s)?'':/&&|;|\\|/.test(s)?'c':(/\\bvitest\\b|^\\s*node\\s/.test(s)?'1':'')" 2>/dev/null)
+  if [ "$K" = 1 ]; then S=1; elif [ "$K" = c ] && [ "$T" = vitest ]; then S=1; C=1; fi
+  T=vitest ;;
+esac
 case "$T" in
-  vitest) if [ -n "$S" ]; then set -- --reporter=verbose "$@"; else set -- vitest run --reporter=verbose "$@"; fi ;;
+  vitest) if [ -n "$C" ]; then :; elif [ -n "$S" ]; then set -- --reporter=verbose "$@"; else set -- vitest run --reporter=verbose "$@"; fi ;;
   playwright) set -- playwright test --reporter=list "$@" ;;
 esac
 if [ -z "$L" ] && [ "$NK" = yarn.lock ]; then
@@ -483,7 +562,10 @@ if [ -z "$L" ] && [ "$NK" = package-lock.json ]; then
     cd -- "$N" && npm ci || exit $?
     cd -- "$W" || exit 2
   fi
-  [ -n "$S" ] && exec npm test -- "$@"
+  if [ -n "$S" ]; then
+    [ $# -gt 0 ] && exec npm test -- "$@"
+    exec npm test
+  fi
   exec npx --no-install "$@"
 fi
 # Without a packageManager field corepack takes the newest pnpm, which can refuse a lockfile an older one wrote.
@@ -508,7 +590,7 @@ def node_files(cls_filter):
 class Vitest:
     name = "vitest"
     # heavy.sh counts "passed"/"failed" lines as progress; vitest's verbose lines start with a mark instead.
-    progress = r"^\s*[\u2713\u00d7\u2717\u2718\u2193]\s.*|^Progress: .*|^Packages: .*"
+    progress = r"^\s*[\u2713\u00d7\u2717\u2718\u2193]\s.*|^\s*(?:not )?ok \d+ .*|^Progress: .*|^Packages: .*"
 
     @staticmethod
     def mode(repo):
@@ -519,7 +601,9 @@ class Vitest:
         """A shell that goes to the project folder, installs with the lockfile (pnpm or npm) and runs vitest. Each filter
         piece (split on |) is a file filter; with none, everything runs."""
         files = node_files(cls_filter)
-        return ["sh", "-c", VITEST_SCRIPT, "vitest", os.path.dirname(project) or "."] + list(extra) + files
+        # A filtered run is named so the script keeps vitest on those files, even when the test script is chained.
+        return ["sh", "-c", VITEST_SCRIPT, "vitest-files" if files else "vitest", os.path.dirname(project) or "."] \
+            + list(extra) + files
 
     @staticmethod
     def failures(text):
@@ -540,20 +624,24 @@ class Vitest:
                                 and not VITEST_FAIL_BLOCK.match(lines[end]):
                             end += 1
                         into.setdefault(name, "\n".join(lines[i:end]))
-        return [(n, blocks.get(n) or first.get(n, "")) for n in list(first) + [b for b in blocks if b not in first]]
+        got = [(n, blocks.get(n) or first.get(n, "")) for n in list(first) + [b for b in blocks if b not in first]]
+        return got + [(n, d) for n, d in node_failures(text) if n not in first and n not in blocks]
 
     @staticmethod
     def counts(text):
         """(passed, failed, skipped) from the "Tests  N failed | M passed | K skipped (T)" line or node:test or TAP counts, else zeros."""
         text = ANSI.sub("", text)
         found = re.findall(r"^\s*Tests\s+(\d.*)$", text, re.M)
-        if not found:  # a "test" script that runs node --test prints its own counts, as node:test or TAP lines
-            n = {}
-            for k, v in re.findall(r"^\s*(?:\u2139|#)\s+(pass|fail|skipped|todo)\s+(\d+)\s*$", text, re.M):
-                n[k] = int(v)
-            return n.get("pass", 0), n.get("fail", 0), n.get("skipped", 0) + n.get("todo", 0)
-        n = {k: int(v) for v, k in re.findall(r"(\d+) (failed|passed|skipped|todo)", found[-1])}
-        return n.get("passed", 0), n.get("failed", 0), n.get("skipped", 0) + n.get("todo", 0)
+        # A "test" script that runs node --test prints its own counts, as node:test or TAP lines, one set for each
+        # run of it. A chained script prints these as well as vitest's, and they add up.
+        n = {}
+        for k, v in re.findall(r"^\s*(?:\u2139|#)\s+(pass|fail|skipped|todo)\s+(\d+)\s*$", text, re.M):
+            n[k] = n.get(k, 0) + int(v)
+        node = (n.get("pass", 0), n.get("fail", 0), n.get("skipped", 0) + n.get("todo", 0))
+        if not found:
+            return node
+        v = {k: int(c) for c, k in re.findall(r"(\d+) (failed|passed|skipped|todo)", found[-1])}
+        return (v.get("passed", 0) + node[0], v.get("failed", 0) + node[1], v.get("skipped", 0) + v.get("todo", 0) + node[2])
 
     @staticmethod
     def class_of(test):
@@ -2354,6 +2442,36 @@ def vitest_checks(fails, fixture):
         fails.append(f"a failure carries 12 lines at most: {[len(d.splitlines()) for _, d in got]}")
     if V.counts("     Tests  1 failed (1)\n     Tests  2 passed | 1 todo | 1 skipped (4)\n") != (2, 0, 2):
         fails.append("the last vitest Tests line counts, and todo counts as skipped")
+    # node --test, run by a chained "test" script: a failed test is named file > suite > test, as TAP or as spec output.
+    nt_root = os.getcwd()
+    nt_want = ["scripts/test-generate.mjs > generator > emits the header", "scripts/test-generate.mjs > escapes names"]
+    nt_tap = fixture("node-test-tap-failed.log").replace("@ROOT@", nt_root)
+    nt_spec = fixture("node-test-spec-failed.log").replace("@ROOT@", nt_root)
+    for label, text in (("TAP", nt_tap), ("spec", nt_spec)):
+        nt_got = V.failures(text)
+        nt_names = [n for n, _ in nt_got]
+        # The spec reporter does not say which suite a test is in, and it lists only the tests that failed.
+        if nt_names != (nt_want if label == "TAP" else [w.replace("generator > ", "") for w in nt_want]):
+            fails.append(f"node --test failures, {label}: want {nt_want}, got {nt_names}")
+        elif "1 !== 2" not in nt_got[0][1] or "boom" in nt_got[0][1]:
+            fails.append(f"a node --test failure must carry its own lines: {nt_got[0][1]!r}")
+        if V.counts(text) != (2, 2, 1):
+            fails.append(f"node --test counts, {label}: {V.counts(text)}")
+        if V.class_of(nt_names[0]) != "scripts/test-generate.mjs":
+            fails.append(f"the class of a node --test failure is its file: {V.class_of(nt_names[0])}")
+    nt_crash = "TAP version 13\n# Subtest: c.mjs\nnot ok 1 - c.mjs\n  ---\n  location: '" + nt_root + "/c.mjs:1:1'\n  failureType: 'testCodeFailure'\n  error: 'test failed'\n  ...\n"
+    if [n for n, _ in V.failures(nt_crash)] != ["c.mjs"]:
+        fails.append(f"a node --test file that fails to run is named by the file: {V.failures(nt_crash)}")
+    nt_todo = "# Subtest: a\nnot ok 1 - a # TODO\n  ---\n  location: '" + nt_root + "/a.mjs:1:1'\n  ...\nok 2 - b # SKIP\n"
+    if V.failures(nt_todo):
+        fails.append("a node --test todo or skip is not a failure")
+    if V.failures(fixture("vitest-passed.log")) or V.failures("# Subtest: a\nok 1 - a\n# tests 1\n# pass 1\n# fail 0\n"):
+        fails.append("a passing run names no failure")
+    # The chain runs node --test, then vitest twice: every count adds up, and a vitest failure is still named.
+    nt_chain = ("\u2139 tests 3\n\u2139 pass 3\n\u2139 fail 0\n\u2139 skipped 0\n\u2139 todo 0\n"
+             "     Tests  1 failed | 4 passed (5)\n \u00d7 src/a.test.ts > t 1ms\n")
+    if V.counts(nt_chain) != (7, 1, 0) or [n for n, _ in V.failures(nt_chain)] != ["src/a.test.ts > t"]:
+        fails.append(f"a chained run adds node --test counts to vitest's and names both kinds: {V.counts(nt_chain)} {V.failures(nt_chain)}")
     if hl:
         w = hl.Watch(re.compile("x"))
         w.count(" \u2713 src/a.test.ts > t 1ms")
@@ -2822,14 +2940,47 @@ def node_checks(fails, fixture):
         rc, err, calls = run_script_in(d, "packages/dopa/package.json", "vitest", "test/a.test.ts|test/b.test.ts")
         if rc != 0 or calls[1:] != ["npm test -- --reporter=verbose test/a.test.ts test/b.test.ts in dopa"]:
             fails.append(f"a package.json with a test script must run npm test with the args after --: {rc} {calls} {err}")
-    for script in ('echo \\"Error: no test specified\\" && exit 1', "jest", "vitest run && tsc", "node a.js; node b.js"):
+    for script in ('echo \\"Error: no test specified\\" && exit 1', "jest"):
         with tempfile.TemporaryDirectory() as d:
             tree(d, "package-lock.json", ())
             with open(os.path.join(d, "packages", "dopa", "package.json"), "w") as fh:
                 fh.write(json.dumps({"scripts": {"test": script}}) + "\n")
             rc, err, calls = run_script_in(d, "packages/dopa/package.json", "vitest")
             if rc != 0 or calls[1:] != ["npx --no-install vitest run --reporter=verbose in dopa"]:
-                fails.append(f"a test script {script!r} that is a placeholder, jest or chained must keep the bare vitest run: {rc} {calls} {err}")
+                fails.append(f"a test script {script!r} that is a placeholder or jest must keep the bare vitest run: {rc} {calls} {err}")
+    # A plain vitest script, a single node file and the placeholder with a chain in it keep the paths they had.
+    for script, want in (("vitest run", "npm test -- --reporter=verbose in dopa"),
+                         ("TZ=UTC vitest run --root .", "npm test -- --reporter=verbose in dopa"),
+                         ("node scripts/run-tests.js", "npm test -- --reporter=verbose in dopa"),
+                         ('echo \\"Error: no test specified\\" && exit 1', "npx --no-install vitest run --reporter=verbose in dopa")):
+        with tempfile.TemporaryDirectory() as d:
+            tree(d, "package-lock.json", ())
+            with open(os.path.join(d, "packages", "dopa", "package.json"), "w") as fh:
+                fh.write(json.dumps({"scripts": {"test": script}}) + "\n")
+            rc, err, calls = run_script_in(d, "packages/dopa/package.json", "vitest")
+            if rc != 0 or calls[1:] != [want]:
+                fails.append(f"a full run of the test script {script!r} must stay {want!r}: {rc} {calls} {err}")
+    # A chained "test" script is run whole by a full run: npm test, with no reporter added, since it would reach
+    # only the last command. A filtered run of it keeps vitest on the files, and the placeholder stays bare.
+    for script in ("node --test scripts/t.mjs && vitest run src && npm test -w cli", "vitest run && tsc", "node a.js; node b.js",
+                   "node a.js | tee out.log"):
+        with tempfile.TemporaryDirectory() as d:
+            tree(d, "package-lock.json", ())
+            with open(os.path.join(d, "packages", "dopa", "package.json"), "w") as fh:
+                fh.write(json.dumps({"scripts": {"test": script}}) + "\n")
+            rc, err, calls = run_script_in(d, "packages/dopa/package.json", "vitest")
+            if rc != 0 or calls[1:] != ["npm test in dopa"]:
+                fails.append(f"a full run of the chained test script {script!r} must run npm test whole: {rc} {calls} {err}")
+            rc, err, calls = run_script_in(d, "packages/dopa/package.json", "vitest", "test/a.test.ts|test/b.test.ts")
+            if rc != 0 or calls[1:] != ["npx --no-install vitest run --reporter=verbose test/a.test.ts test/b.test.ts in dopa"]:
+                fails.append(f"a filtered run of the chained test script {script!r} must stay on vitest and the files: {rc} {calls} {err}")
+    with tempfile.TemporaryDirectory() as d:
+        tree(d, "pnpm-lock.yaml", ())
+        with open(os.path.join(d, "packages", "dopa", "package.json"), "w") as fh:
+            fh.write(json.dumps({"scripts": {"test": "node --test a.mjs && vitest run"}}) + "\n")
+        rc, err, calls = run_script_in(d, "packages/dopa/package.json", "vitest")
+        if rc != 0 or calls != ["pnpm install --frozen-lockfile in dopa", "pnpm run test in dopa"]:
+            fails.append(f"a pnpm package with a chained test script must run pnpm run test whole: {rc} {calls} {err}")
     with tempfile.TemporaryDirectory() as d:
         tree(d, "pnpm-lock.yaml", ())
         with open(os.path.join(d, "packages", "dopa", "package.json"), "w") as fh:
@@ -4437,6 +4588,8 @@ case "$*" in
   *exec*) [ -f "$FAKE_DIR/exec-zero" ] && { cat "$FAKE_DIR/exec-zero"; exit 0; } ;;
 esac
 case "$*" in
+  *"run test"*) cat "$FAKE_DIR/node-full"; exit 1 ;;
+  *"scripts/test-generate.mjs"*) echo "No test files found, exiting with code 1"; exit 1 ;;
   *"src/cart/cart.test.tsx"*) echo "     Tests  2 passed (2)"; exit 0 ;;
   *none?.test.ts*) echo "No test files found, exiting with code $(cat "$FAKE_DIR/nofiles.rc")"; exit "$(cat "$FAKE_DIR/nofiles.rc")" ;;
   *"exec vitest"*)
@@ -4458,6 +4611,24 @@ exit 0
             fails.append(f"summary row for a vitest job: {out}")
         if "flaky nrepo src/cart/cart.test.tsx > Cart > adds an item" not in brain_list("--kind", "flaky"):
             fails.append(f"a failed vitest test that passes alone is flaky in brain: {brain_list('--kind', 'flaky')!r}")
+
+        # A "test" script chained with node --test runs whole, and a failed node test is a named failure in brain.
+        repo_c = os.path.join(d, "crepo")
+        os.makedirs(os.path.join(repo_c, "web"))
+        with open(os.path.join(repo_c, "web", "package.json"), "w") as fh:
+            fh.write(json.dumps({"scripts": {"test": "node --test scripts/test-generate.mjs && vitest run src"}}) + "\n")
+        open(os.path.join(repo_c, "web", "pnpm-lock.yaml"), "w").write("{}\n")
+        put("node-full", fixture("node-test-tap-failed.log").replace("@ROOT@", repo_c))
+        rc, out, calls = run(f"{repo_c} web/package.json\n")
+        if calls[:2] != ["pnpm install --frozen-lockfile in web", "pnpm run test in web"] \
+                or any("exec vitest run --reporter=verbose in web" in c for c in calls[:2]):
+            fails.append(f"a chained test script must run whole through the queue: {calls}")
+        if rc != 1 or not re.search(r"crepo:package\.json\s+vitest/vitest\s+full\s+fail\s+2\s+2\s+0", out):
+            fails.append(f"summary row for a chained job must name both node --test failures as real ({rc}): {out}")
+        listed = brain_list()
+        if "scripts/test-generate.mjs > generator > emits the header" not in listed \
+                or "scripts/test-generate.mjs > escapes names" not in listed or "scripts/test-generate.mjs > generator\n" in listed:
+            fails.append(f"a failing node --test test must be named in brain: {listed!r}")
 
         # Vitest edge cases. The lockfile may sit above the package; a yarn project is refused; a path may start with -;
         # a failed rerun filter may too; a filter that matches nothing is not a pass; the result marks keep a run alive.

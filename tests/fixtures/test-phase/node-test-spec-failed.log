@@ -1,0 +1,55 @@
+> barako-client@1.0.0 test
+> node --test scripts/test-generate.mjs && vitest run src && npm test -w cli
+
+✔ passes (1.5ms)
+▶ generator
+  ✖ emits the header (1.5ms)
+  ✔ inner ok (1.5ms)
+✖ generator (1.5ms)
+✖ escapes names (1.5ms)
+﹣ skipped one (1.5ms) # SKIP
+ℹ tests 5
+ℹ suites 1
+ℹ pass 2
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 1
+ℹ todo 0
+ℹ duration_ms 99.630917
+
+✖ failing tests:
+
+test at scripts/test-generate.mjs:5:3
+✖ emits the header (1.5ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  1 !== 2
+  
+      at TestContext.<anonymous> (file://@ROOT@/scripts/test-generate.mjs:5:43)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.start (node:internal/test_runner/test:944:17)
+      at node:internal/test_runner/test:1440:71
+      at node:internal/per_context/primordials:466:82
+      at new Promise (<anonymous>)
+      at new SafePromise (node:internal/per_context/primordials:435:3)
+      at node:internal/per_context/primordials:466:9
+      at Array.map (<anonymous>) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 2,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at scripts/test-generate.mjs:8:1
+✖ escapes names (1.5ms)
+  Error: boom
+      at TestContext.<anonymous> (file://@ROOT@/scripts/test-generate.mjs:8:37)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+      at Suite.postRun (node:internal/test_runner/test:1173:19)
+      at Suite.run (node:internal/test_runner/test:1457:10)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
