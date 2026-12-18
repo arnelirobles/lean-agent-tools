@@ -1,6 +1,6 @@
 {
   "name": "lean-agent-tools",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Adds hooks, scripted gates, the test queue and test tools to the lean-agent skills. Install it alongside the lean-agent plugin. Brain is a separate plugin.",
   "author": {
     "name": "Arnel Robles",
